@@ -763,6 +763,7 @@ struct GeneSummaryAccumulator {
     double n_modern_conf = 0.0;       // Gamma-weighted modern confident (damage-evidence reads)
     double sum_posterior = 0.0;       // Gamma-weighted posterior over damage-evidence reads
     double sum_fident = 0.0;          // Gamma-weighted identity over assigned reads
+    double sum_fident_sq = 0.0;       // Gamma-weighted squared identity (for stdev)
     double sum_aln_len = 0.0;       // Sum of alignment lengths (for avg)
     double sum_aln_len_sq = 0.0;    // Sum of squared aln lengths (for std)
     std::vector<float> coverage;    // Per-position coverage depth (gamma-weighted)
@@ -776,6 +777,7 @@ struct GeneSummaryAccumulator {
         ++n_reads;
         n_reads_eff += gamma;
         sum_fident += gamma * fident;
+        sum_fident_sq += gamma * fident * fident;
         sum_aln_len += gamma * aln_len_on_target;
         sum_aln_len_sq += gamma * aln_len_on_target * aln_len_on_target;
 
@@ -947,6 +949,13 @@ struct GeneSummaryAccumulator {
         return n_reads_eff > 0 ? static_cast<float>(sum_fident / n_reads_eff) : 0.0f;
     }
 
+    float std_fident() const {
+        if (n_reads_eff <= 1) return 0.0f;
+        double mean = sum_fident / n_reads_eff;
+        double var = (sum_fident_sq / n_reads_eff) - (mean * mean);
+        return static_cast<float>(std::sqrt(std::max(0.0, var)));
+    }
+
     // Ancient fraction based on effective counts
     float ancient_frac() const {
         double total = n_ancient_conf + n_ancient_likely + n_modern_conf;
@@ -965,10 +974,20 @@ struct FunctionalAccumulator {
     float n_modern = 0.0f;
     float n_undetermined = 0.0f;
     double sum_posterior = 0.0;
+    double n_reads_eff = 0.0;      // Total effective (gamma-weighted) reads
+    double sum_depth = 0.0;        // Sum of per-gene mean depths (coverage_mean across genes)
+    double sum_depth_sq = 0.0;     // Sum of squared depths (for coverage_stdev)
+    double sum_fident = 0.0;       // Gamma-weighted sum of identity (avg_identity)
+    double sum_fident_sq = 0.0;    // Gamma-weighted sum of squared identity (stdev_identity)
+    double sum_aln_len = 0.0;      // Gamma-weighted sum of alignment lengths (avg_read_length)
+    double sum_aln_len_sq = 0.0;   // Gamma-weighted sum of squared lengths (stdev_read_length)
 
     void add_gene(uint32_t gene_reads, float gene_ancient, float gene_modern,
                   float gene_undetermined, float gene_mean_posterior,
-                  bool gene_is_damaged) {
+                  bool gene_is_damaged,
+                  float gene_depth_mean, double gene_n_reads_eff,
+                  double gene_sum_fident, double gene_sum_fident_sq,
+                  double gene_sum_aln_len, double gene_sum_aln_len_sq) {
         ++n_genes;
         if (gene_is_damaged) ++n_damaged_genes;
         n_reads += gene_reads;
@@ -976,6 +995,13 @@ struct FunctionalAccumulator {
         n_modern += gene_modern;
         n_undetermined += gene_undetermined;
         sum_posterior += gene_mean_posterior * gene_reads;
+        n_reads_eff += gene_n_reads_eff;
+        sum_depth    += gene_depth_mean;
+        sum_depth_sq += gene_depth_mean * gene_depth_mean;
+        sum_fident    += gene_sum_fident;
+        sum_fident_sq += gene_sum_fident_sq;
+        sum_aln_len    += gene_sum_aln_len;
+        sum_aln_len_sq += gene_sum_aln_len_sq;
     }
 
     float ancient_frac() const {
@@ -989,6 +1015,39 @@ struct FunctionalAccumulator {
 
     float damaged_gene_frac() const {
         return n_genes > 0 ? static_cast<float>(n_damaged_genes) / static_cast<float>(n_genes) : 0.0f;
+    }
+
+    float coverage_mean() const {
+        return n_genes > 0 ? static_cast<float>(sum_depth / n_genes) : 0.0f;
+    }
+
+    float coverage_stdev() const {
+        if (n_genes < 2) return 0.0f;
+        double mean = sum_depth / n_genes;
+        double var = (sum_depth_sq / n_genes) - (mean * mean);
+        return static_cast<float>(std::sqrt(std::max(0.0, var)));
+    }
+
+    float avg_identity() const {
+        return n_reads_eff > 0 ? static_cast<float>(sum_fident / n_reads_eff) : 0.0f;
+    }
+
+    float stdev_identity() const {
+        if (n_reads_eff <= 1) return 0.0f;
+        double mean = sum_fident / n_reads_eff;
+        double var = (sum_fident_sq / n_reads_eff) - (mean * mean);
+        return static_cast<float>(std::sqrt(std::max(0.0, var)));
+    }
+
+    float avg_read_length() const {
+        return n_reads_eff > 0 ? static_cast<float>(sum_aln_len / n_reads_eff) : 0.0f;
+    }
+
+    float stdev_read_length() const {
+        if (n_reads_eff <= 1) return 0.0f;
+        double mean = sum_aln_len / n_reads_eff;
+        double var = (sum_aln_len_sq / n_reads_eff) - (mean * mean);
+        return static_cast<float>(std::sqrt(std::max(0.0, var)));
     }
 };
 
@@ -3756,7 +3815,10 @@ int cmd_damage_annotate(int argc, char* argv[]) {
                 const float n_und = static_cast<float>(gene_acc.n_undetermined);
                 const float mean_post = gene_acc.avg_posterior();
                 const bool gene_damaged = (mean_post >= threshold);
-                fa.add_gene(static_cast<uint32_t>(std::round(eff)), n_anc, n_mod, n_und, mean_post, gene_damaged);
+                fa.add_gene(static_cast<uint32_t>(std::round(eff)), n_anc, n_mod, n_und, mean_post, gene_damaged,
+                            gene_acc.depth_mean(), gene_acc.n_reads_eff,
+                            gene_acc.sum_fident, gene_acc.sum_fident_sq,
+                            gene_acc.sum_aln_len, gene_acc.sum_aln_len_sq);
             } else if (verbose && func_acc.empty()) {
                 std::cerr << "  Warning: first gene_passes target not found in map: \""
                           << target_name << "\"\n";
@@ -3976,7 +4038,10 @@ int cmd_damage_annotate(int argc, char* argv[]) {
         } else {
             ff_fs << "db\tfunction_id\tlevel\tn_genes\tn_reads\tn_ancient\tn_modern\tn_undetermined\t"
                      "ancient_frac\tci_low\tci_high\tmean_posterior\t"
-                     "n_damaged_genes\tdamaged_gene_frac\tdamage_enrichment\n";
+                     "n_damaged_genes\tdamaged_gene_frac\tdamage_enrichment\t"
+                     "coverage_mean\tcoverage_stdev\t"
+                     "avg_identity\tstdev_identity\t"
+                     "avg_read_length\tstdev_read_length\n";
             uint32_t global_genes = 0, global_damaged = 0;
             for (const auto& [fid, fa] : func_acc) {
                 global_genes   += fa.n_genes;
@@ -3999,7 +4064,10 @@ int cmd_damage_annotate(int argc, char* argv[]) {
                       << fa.mean_posterior() << '\t'
                       << fa.n_damaged_genes << '\t'
                       << dam_frac << '\t'
-                      << enrich << '\n';
+                      << enrich << '\t'
+                      << std::setprecision(4) << fa.coverage_mean() << '\t' << fa.coverage_stdev() << '\t'
+                      << fa.avg_identity() << '\t' << fa.stdev_identity() << '\t'
+                      << std::setprecision(2) << fa.avg_read_length() << '\t' << fa.stdev_read_length() << '\n';
             }
             if (verbose) std::cerr << "Functional summary written to: " << functional_summary_file
                                    << " (" << func_acc.size() << " functions)\n";
